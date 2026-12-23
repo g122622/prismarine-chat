@@ -241,3 +241,72 @@ describe('Chat parser edge cases', function () {
     expect(msg.toString()).toBe('')
   })
 })
+
+describe('NBT chat components with numeric arguments', function () {
+  const local = require('../index.js')
+  const { processNbtMessage } = local
+  const registry = {
+    language: require('minecraft-data')('26.3').language,
+    type: 'pc'
+  }
+  const ChatMessage = local(registry)
+  const render = (msg) => new ChatMessage(JSON.parse(processNbtMessage(msg))).toString()
+
+  it('renders long arguments with Java Long.toString and mixed lists', function () {
+    const msg = {
+      type: 'compound',
+      name: '',
+      value: {
+        type: { type: 'string', value: 'translatable' },
+        translate: { type: 'string', value: 'commands.time.set.absolute' },
+        with: {
+          type: 'list',
+          value: {
+            type: 'compound',
+            value: [
+              { '': { type: 'string', value: 'minecraft:overworld' } },
+              { '': { type: 'long', value: [0, 25001] } }
+            ]
+          }
+        }
+      }
+    }
+    expect(render(msg)).toBe('Set minecraft:overworld to 25001 tick(s)')
+  })
+
+  it('renders float and double arguments with Java toString', function () {
+    const msg = {
+      type: 'compound',
+      name: '',
+      value: {
+        type: { type: 'string', value: 'translatable' },
+        translate: { type: 'string', value: 'x %s %s %s' },
+        with: {
+          type: 'list',
+          value: {
+            type: 'compound',
+            value: [
+              { '': { type: 'float', value: 1.0 } },
+              { '': { type: 'double', value: 9.999999747378752e-6 } },
+              { '': { type: 'float', value: 10000.1 } }
+            ]
+          }
+        }
+      }
+    }
+    expect(render(msg)).toBe('x 1.0 9.999999747378752E-6 10000.1')
+  })
+
+  it('renders homogeneous numeric and string lists', function () {
+    const msg = {
+      type: 'compound',
+      name: '',
+      value: {
+        type: { type: 'string', value: 'translatable' },
+        translate: { type: 'string', value: 'The game time is %s tick(s)' },
+        with: { type: 'list', value: { type: 'long', value: [73n] } }
+      }
+    }
+    expect(render(msg)).toBe('The game time is 73 tick(s)')
+  })
+})

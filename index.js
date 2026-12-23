@@ -1,7 +1,6 @@
 const mojangson = require('mojangson')
 const vsprintf = require('./format')
 const debug = require('debug')('minecraft-protocol')
-const nbt = require('prismarine-nbt')
 const getValueSafely = (obj, key, def) => Object.hasOwn(obj, key) ? obj[key] : def
 const MAX_CHAT_DEPTH = 8
 const MAX_CHAT_LENGTH = 4096
@@ -558,14 +557,138 @@ function uuidFromIntArray (arr) {
   arr.forEach((num, index) => { buf.writeInt32BE(num, index * 4) })
   return buf.toString('hex')
 }
+// Java Float.toString/Double.toString: shortest round-trip decimal, plain in [1e-3, 1e7), uppercase E otherwise.
+function formatJavaDecimal (digits, exp10) {
+  if (exp10 < -3 || exp10 >= 7) {
+    const first = digits[0]
+    const rest = digits.slice(1)
+    return `${first}.${rest.length > 0 ? rest : '0'}E${exp10}`
+  }
+  if (exp10 >= 0) {
+    if (digits.length > exp10 + 1) {
+      return `${digits.slice(0, exp10 + 1)}.${digits.slice(exp10 + 1)}`
+    }
+    return `${digits}${'0'.repeat(exp10 + 1 - digits.length)}.0`
+  }
+  return `0.${'0'.repeat(-exp10 - 1)}${digits}`
+}
+
+function splitDigits (text) {
+  let mantissa = text
+  let exponent = 0
+  const expIndex = text.search(/[eE]/)
+  if (expIndex >= 0) {
+    mantissa = text.slice(0, expIndex)
+    exponent = Number.parseInt(text.slice(expIndex + 1), 10)
+  }
+  const dotIndex = mantissa.indexOf('.')
+  const intPart = dotIndex >= 0 ? mantissa.slice(0, dotIndex) : mantissa
+  const fracPart = dotIndex >= 0 ? mantissa.slice(dotIndex + 1) : ''
+  const rawDigits = intPart + fracPart
+  const firstNonZero = rawDigits.search(/[1-9]/)
+  if (firstNonZero < 0) {
+    return { digits: '0', exp10: 0 }
+  }
+  const exponent10 = intPart.length - firstNonZero - 1 + exponent
+  const digits = rawDigits.slice(firstNonZero).replace(/0+$/, '')
+  return { digits: digits.length > 0 ? digits : '0', exp10: exponent10 }
+}
+
+function javaFloatToString (value) {
+  const f = Math.fround(value)
+  if (Number.isNaN(f)) return 'NaN'
+  if (!Number.isFinite(f)) return f < 0 ? '-Infinity' : 'Infinity'
+  if (Object.is(f, -0)) return '-0.0'
+  if (f === 0) return '0.0'
+  const sign = f < 0 ? '-' : ''
+  const abs = Math.abs(f)
+  let candidate = null
+  for (let precision = 1; precision <= 9; precision += 1) {
+    const text = abs.toPrecision(precision)
+    if (Math.fround(Number.parseFloat(text)) === Math.fround(abs)) {
+      candidate = text
+      break
+    }
+  }
+  if (candidate === null) candidate = abs.toPrecision(9)
+  const { digits, exp10 } = splitDigits(candidate)
+  return `${sign}${formatJavaDecimal(digits, exp10)}`
+}
+
+function javaDoubleToString (value) {
+  if (Number.isNaN(value)) return 'NaN'
+  if (!Number.isFinite(value)) return value < 0 ? '-Infinity' : 'Infinity'
+  if (Object.is(value, -0)) return '-0.0'
+  if (value === 0) return '0.0'
+  const sign = value < 0 ? '-' : ''
+  const { digits, exp10 } = splitDigits(Math.abs(value).toString())
+  return `${sign}${formatJavaDecimal(digits, exp10)}`
+}
+
+function tagToPlain (tag, key, inWith) {
+  if (!tag || tag.type === 'end') return null
+  switch (tag.type) {
+    case 'string':
+      return tag.value
+    case 'byte':
+    case 'short':
+    case 'int':
+      return inWith ? Number(tag.value).toString() : tag.value
+    case 'long': {
+      let value = tag.value
+      if (Array.isArray(value) && value.length === 2) {
+        value = BigInt.asIntN(64, (BigInt(value[0]) << 32n) | BigInt.asUintN(32, BigInt(value[1])))
+      } else if (value && typeof value.valueOf === 'function' && typeof value.valueOf() === 'bigint') {
+        value = value.valueOf()
+      }
+      const text = String(value)
+      return inWith ? text : (Math.abs(Number(value)) <= Number.MAX_SAFE_INTEGER ? Number(value) : text)
+    }
+    case 'float':
+      return inWith ? javaFloatToString(tag.value) : tag.value
+    case 'double':
+      return inWith ? javaDoubleToString(tag.value) : tag.value
+    case 'list': {
+      const type = tag.value && tag.value.type
+      const items = (tag.value && tag.value.value) || []
+      if (type === 'compound' || type === 'end') {
+        return items.map((item) => tagToPlain({ type: type || 'end', value: item }, key, inWith))
+      }
+      const elementInWith = key === 'with' ? true : inWith
+      return items.map((item) => tagToPlain({ type, value: item }, key, elementInWith))
+    }
+    case 'compound': {
+      const keys = Object.keys(tag.value)
+      if (keys.length === 1 && keys[0] === '') {
+        const inner = tag.value['']
+        const primitive = inner.type === 'string' || inner.type === 'byte' || inner.type === 'short' ||
+          inner.type === 'int' || inner.type === 'long' || inner.type === 'float' || inner.type === 'double'
+        const converted = tagToPlain(inner, key, inWith)
+        return primitive ? { text: converted } : converted
+      }
+      const out = {}
+      for (const childKey of keys) {
+        if (childKey === 'id' && tag.value[childKey].type === 'intArray' && tag.value[childKey].value.length === 4) {
+          out[childKey] = uuidFromIntArray(tag.value[childKey].value)
+          continue
+        }
+        out[childKey] = tagToPlain(tag.value[childKey], childKey, childKey === 'with')
+      }
+      return out
+    }
+    case 'intArray':
+      return tag.value
+    case 'longArray':
+      return tag.value
+    default:
+      return tag.value
+  }
+}
+
 function processNbtMessage (msg) {
   if (!msg || msg.type === 'end') return null
-  const simplified = nbt.simplify(msg)
-  const json = JSON.stringify(simplified, (key, val) => {
-    if (key === 'id' && Array.isArray(val)) return uuidFromIntArray(val)
-    return val
-  })
-  return json
+  const plain = tagToPlain(msg, '', false)
+  return JSON.stringify(plain)
 }
 module.exports.processNbtMessage = processNbtMessage
 
